@@ -1,3 +1,9 @@
+"""
+Functions defined below are for identifying the ReMap signal at any
+particular nucleotide.
+"""
+
+
 import numpy as np
 import torch
 import torch.nn as nn
