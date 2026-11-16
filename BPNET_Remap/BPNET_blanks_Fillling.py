@@ -15,11 +15,11 @@ python BPNET_blanks_Fillling.py \\
     --signal_ckpt            /download it from (https://drive.google.com/file/d/1H588-B-aCaedEehoWoqdFv-FepmqzVDM/view?usp=drive_link) \\
     --new_sequence_label_tsv /path/to/new_test.tsv \\
     --new_signal_tsv         /path/to/new_sequence_test.tsv
+    --bpnet_dir              /BPNET_Remap/bpnet.py
 
 
-
-Requires bpnet.py (load_bpnet, fill_missing_signals) in the same
-folder as this script, or pass --bpnet_dir /path/to/that/folder.
+bpnet.py (load_bpnet, fill_missing_signals) is in the same
+folder as this script - /BPNET_Remap/bpnet.py
 """
 import argparse
 import sys
