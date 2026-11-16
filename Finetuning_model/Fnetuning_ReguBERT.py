@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os, argparse, numpy as np, pandas as pd, torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from transformers import (BertModel, AdamW, get_linear_schedule_with_warmup,
                           AutoTokenizer)
@@ -22,9 +23,6 @@ def parse_args():
     p.add_argument("--feature_prefix", default="sequence")
 
     # Hard cap for how many characters any single BPE token may span.
-    # Word boundaries are inserted every k chars so BPE merges cannot
-    # produce a token wider than k characters. The sequence is NOT split
-    # into subsequences — it is tokenized as one unit.
     p.add_argument("--max_chars_per_token", type=int, default=30,
                    help="Insert word boundaries so no BPE token can span > this many characters.")
 
@@ -32,10 +30,21 @@ def parse_args():
     p.add_argument("--learning_rate", type=float, required=True)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--hidden_dropout_prob", type=float, default=0.1)
-    p.add_argument("--feature_projection_dim", type=int, default=512)
+    p.add_argument("--feature_projection_dim", type=int, required=True)
     p.add_argument("--freeze_bert", action="store_true")
-    p.add_argument("--train_file", required=True)
-    p.add_argument("--dev_file", required=True)
+
+    # --- train_file no longer hard-required: not needed for --test_only ---
+    p.add_argument("--train_file", default=None,
+                   help="Required unless --test_only is set.")
+    p.add_argument("--dev_file", required=True,
+                   help="Used for training eval. Not used when --test_only is set.")
+
+    # --- added: separate test file for prediction, kept distinct from dev_file ---
+    p.add_argument("--test_file", default=None,
+                   help="Prediction input when --test_only is set "
+                        "(its matching {feature_prefix}_test.tsv, e.g. sequence_test.tsv, "
+                        "is auto-discovered via feature_path()). Required when --test_only is set.")
+
     p.add_argument("--output_dir", default="results")
     p.add_argument("--warmup_proportion", type=float, default=0.1)
     p.add_argument("--weight_decay", type=float, default=0.01)
@@ -54,9 +63,17 @@ def parse_args():
     p.add_argument("--amp", action="store_true",
                    help="Enable mixed precision (recommended on A40)")
 
+    # === added for prediction ===================================================
+    p.add_argument("--test_only", action="store_true",
+                   help="Skip training entirely. Load --checkpoint_path and run inference "
+                        "on --dev_file (auto-paired with its sequence_dev.tsv), writing predictions.tsv.")
+    p.add_argument("--checkpoint_path", default=None,
+                   help="Path to a trained best_model.pt. Required when --test_only is set.")
+    # =============================================================================
+
     return p.parse_args()
 
-# ──────────────────────── Data helpers / Dataset ─────────────────────────
+# ──────────────────── Data helpers / Dataset ─────────────────────────
 def feature_path(seq_label_path, prefix):
     base  = os.path.dirname(seq_label_path)
     split = os.path.basename(seq_label_path).split(".")[0]   # train / dev
@@ -81,23 +98,6 @@ class DNADatasetWithFeatures(Dataset):
     """
     Tokenizes the full DNA sequence as a single unit while enforcing a
     maximum BPE token width of `max_chars_per_token` characters.
-
-    How the constraint works
-    ─────────────────────────
-    The sequence is NOT split into separate subsequences.  Instead, word
-    boundaries are inserted every k characters by passing the sequence as a
-    list of k-length strings with `is_split_into_words=True`.  The BPE
-    tokenizer then merges freely *within* each word but cannot merge *across*
-    a word boundary, so no single token can ever span more than k characters.
-    Any natural BPE token that would have crossed a hard chunk boundary is
-    preserved as long as it fits within k characters.
-
-    Per-token ReMap signal pooling
-    ──────────────────────────────
-    `offset_mapping` gives the character span of each token within its word.
-    Combined with `word_ids`, we recover the absolute base-pair coordinates
-    of every token and mean-pool the per-base ReMap scores over those
-    coordinates to produce one scalar feature per token.
     """
 
     def __init__(self, seqs, feats, labels, tokenizer,
@@ -119,7 +119,6 @@ class DNADatasetWithFeatures(Dataset):
         seq          = self.seqs[idx]
         per_base_feat = torch.tensor(self.feats[idx], dtype=torch.float32)
 
-        # ── Align feature vector length to actual sequence length ──────────
         seq_len = len(seq)
         if self.per_base_len != seq_len:
             if self.per_base_len < seq_len:
@@ -128,33 +127,24 @@ class DNADatasetWithFeatures(Dataset):
             else:
                 per_base_feat = per_base_feat[:seq_len]
 
-        # ── Insert word boundaries every k chars ───────────────────────────
-        # This is NOT subsequence splitting.  The full sequence is tokenized
-        # as one unit; the list just tells the tokenizer where word boundaries
-        # are so BPE merges are capped at k characters wide.
         words = [seq[i:i + self.k] for i in range(0, seq_len, self.k)]
 
-        # ── Tokenize the full sequence (one call, dynamic length) ──────────
         enc = self.tok(
             words,
-            is_split_into_words=True,     # words = boundary markers, not separate seqs
+            is_split_into_words=True,
             add_special_tokens=True,
-            truncation=False,             # keep full sequence
-            padding=False,               # collator pads per batch
+            truncation=False,
+            padding=False,
             return_attention_mask=True,
-            return_offsets_mapping=True,  # (L, 2) offsets within each word
+            return_offsets_mapping=True,
             return_tensors="pt"
         )
 
-        input_ids = enc["input_ids"].squeeze(0)       # (L,)
-        attn_mask = enc["attention_mask"].squeeze(0)  # (L,)
-        offsets   = enc["offset_mapping"].squeeze(0)  # (L, 2)
-        word_ids  = enc.word_ids(batch_index=0)       # list[int | None], length L
+        input_ids = enc["input_ids"].squeeze(0)
+        attn_mask = enc["attention_mask"].squeeze(0)
+        offsets   = enc["offset_mapping"].squeeze(0)
+        word_ids  = enc.word_ids(batch_index=0)
 
-        # ── Pool per-base ReMap scores to per-token scalars ────────────────
-        # word_ids[t] gives which word (boundary block) token t belongs to.
-        # offsets[t] gives (start, end) of that token within its word.
-        # Absolute base-pair position = word_index * k + offset_within_word.
         pooled = []
         L = input_ids.size(0)
 
@@ -165,7 +155,6 @@ class DNADatasetWithFeatures(Dataset):
 
             wid = word_ids[t]
             if wid is None:
-                # Special tokens ([CLS], [SEP]) carry no sequence signal.
                 pooled.append(0.0)
                 continue
 
@@ -174,7 +163,6 @@ class DNADatasetWithFeatures(Dataset):
                 pooled.append(0.0)
                 continue
 
-            # Recover absolute base-pair coordinates for this token.
             abs_s = max(0, min(len(per_base_feat), wid * self.k + int(start_in_word)))
             abs_e = max(0, min(len(per_base_feat), wid * self.k + int(end_in_word)))
 
@@ -183,7 +171,7 @@ class DNADatasetWithFeatures(Dataset):
             else:
                 pooled.append(per_base_feat[abs_s:abs_e].mean().item())
 
-        pooled_feats = torch.tensor(pooled, dtype=torch.float32)  # (L,)
+        pooled_feats = torch.tensor(pooled, dtype=torch.float32)
 
         return dict(
             input_ids      = input_ids,
@@ -195,10 +183,6 @@ class DNADatasetWithFeatures(Dataset):
 
 # ───────────────────────────── Collator ──────────────────────────────────
 def token_aligned_collate(batch, pad_token_id: int, pad_to_multiple_of: int = 8):
-    """
-    Dynamic padding: pads input_ids, attention_mask, and features_token to
-    the longest sequence in the batch (optionally rounded up for AMP).
-    """
     bs      = len(batch)
     lengths = [item["input_ids"].size(0) for item in batch]
     max_len = max(lengths)
@@ -228,21 +212,6 @@ def token_aligned_collate(batch, pad_token_id: int, pad_to_multiple_of: int = 8)
 
 # ─────────────────────────────── Model ───────────────────────────────────
 class DNABERTTokenAlignedFusion(nn.Module):
-    """
-    Token-level fusion of DNABERT-2 sequence embeddings with per-token
-    ReMap signal features.
-
-    Architecture
-    ────────────
-    1. DNABERT-2 encoder  →  token hidden states  (B, L, H)
-    2. Feature projection  →  scalar ReMap score per token (B, L, 1)
-                               projected to (B, L, H) via MLP + LayerNorm
-    3. Fusion              →  concat (B, L, 2H)  →  Linear → ReLU → Dropout
-                               back to (B, L, H)
-    4. Masked mean-pool    →  (B, H)
-    5. Classifier head     →  (B, num_classes)
-    """
-
     def __init__(self, args):
         super().__init__()
         self.dna_enc = BertModel.from_pretrained(args.model_name)
@@ -251,9 +220,8 @@ class DNABERTTokenAlignedFusion(nn.Module):
             for p in self.dna_enc.parameters():
                 p.requires_grad = False
 
-        H = self.dna_enc.config.hidden_size  # typically 768
+        H = self.dna_enc.config.hidden_size
 
-        # Project per-token scalar ReMap score → hidden size
         self.feat_proj = nn.Sequential(
             nn.Linear(1, args.feature_projection_dim),
             nn.ReLU(),
@@ -261,14 +229,12 @@ class DNABERTTokenAlignedFusion(nn.Module):
             nn.LayerNorm(H),
         )
 
-        # Fuse BERT hidden (H) + feature hidden (H) → concat (2H) → back to (H)
         self.fuse = nn.Sequential(
             nn.Linear(2 * H, H),
             nn.ReLU(),
             nn.Dropout(args.hidden_dropout_prob),
         )
 
-        # Classification head
         self.classifier = nn.Sequential(
             nn.Linear(H, 384),
             nn.ReLU(),
@@ -277,24 +243,18 @@ class DNABERTTokenAlignedFusion(nn.Module):
         )
 
     def forward(self, input_ids, attention_mask, features_token):
-        # 1. BERT token embeddings: (B, L, H)
         dna = self.dna_enc(
             input_ids=input_ids,
             attention_mask=attention_mask,
         ).last_hidden_state
 
-        # 2. Project per-token scalar: (B, L) → (B, L, 1) → (B, L, H)
         feat_hid = self.feat_proj(features_token.unsqueeze(-1))
-
-        # 3. Concat and fuse: (B, L, 2H) → (B, L, H)
         fused = self.fuse(torch.cat([dna, feat_hid], dim=-1))
 
-        # 4. Masked mean-pool over sequence length: (B, L, H) → (B, H)
-        mask   = attention_mask.unsqueeze(-1).float()      # (B, L, 1)
-        denom  = mask.sum(dim=1).clamp(min=1.0)            # (B, 1)
-        pooled = (fused * mask).sum(dim=1) / denom         # (B, H)
+        mask   = attention_mask.unsqueeze(-1).float()
+        denom  = mask.sum(dim=1).clamp(min=1.0)
+        pooled = (fused * mask).sum(dim=1) / denom
 
-        # 5. Classify
         return self.classifier(pooled)
 
 
@@ -428,6 +388,53 @@ def run_epoch(model, dl, optim, sched, device,
             y_pred)
 
 
+# === added for prediction ====================================================
+@torch.no_grad()
+def predict_epoch(model, dl, device, use_amp=False):
+    """
+    Like run_epoch(train=False) but also returns per-class softmax
+    probabilities, needed for writing a predictions.tsv.
+    """
+    model.eval()
+    loss_fn     = nn.CrossEntropyLoss()
+    tot_loss    = 0.0
+    y_true, y_pred, all_probs = [], [], []
+    amp_enabled = (use_amp and device.type == "cuda")
+
+    for batch in tqdm(dl, desc="Predict"):
+        ids    = batch["input_ids"].to(device,      non_blocking=True)
+        mask   = batch["attention_mask"].to(device, non_blocking=True)
+        featsT = batch["features_token"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device,         non_blocking=True)
+
+        with autocast(enabled=amp_enabled):
+            logits = model(ids, mask, featsT)
+            loss   = loss_fn(logits, labels)
+
+        tot_loss += loss.item()
+        probs = F.softmax(logits.float(), dim=-1)
+        preds = torch.argmax(logits, dim=1)
+
+        y_pred.extend(preds.detach().cpu().numpy())
+        y_true.extend(labels.detach().cpu().numpy())
+        all_probs.append(probs.detach().cpu().numpy())
+
+    probs_arr = np.concatenate(all_probs, axis=0) if all_probs else np.zeros((0, 0))
+    return (tot_loss / max(1, len(dl)),
+            calc_metrics(y_true, y_pred),
+            y_true, y_pred, probs_arr)
+
+
+def write_predictions(path, sequences, y_true, y_pred, probs, class_names):
+    with open(path, "w") as out:
+        prob_header = "\t".join(f"prob_{c}" for c in class_names)
+        out.write(f"idx\tsequence\ttrue_label\tpredicted_label\t{prob_header}\n")
+        for i, seq in enumerate(sequences):
+            prob_str = "\t".join(f"{p:.4f}" for p in probs[i])
+            out.write(f"{i}\t{seq}\t{y_true[i]}\t{y_pred[i]}\t{prob_str}\n")
+# ==============================================================================
+
+
 # ─────────────────────────── Training loop ───────────────────────────────
 def train(model, train_dl, dev_dl, optim, sched, device, args):
     use_wandb   = args.wandb_project is not None
@@ -505,17 +512,21 @@ def main():
     np.random.seed(args.seed)
     print("Visible GPUs:", os.environ.get("CUDA_VISIBLE_DEVICES", "None"))
 
-    # Load tokenizer from installed transformers (not local DNABERT src)
-# Load tokenizer from the *installed* transformers package, not the local
-    # DNABERT src fork (already cached in sys.modules from the top-of-file
-    # import, which uses an outdated tokenizers API incompatible with the
-    # tokenizers version installed here).
+    # === added for prediction: validate args up front =========================
+    if args.test_only:
+        if args.checkpoint_path is None:
+            raise SystemExit("--test_only requires --checkpoint_path")
+        if args.test_file is None:
+            raise SystemExit("--test_only requires --test_file")
+    else:
+        if args.train_file is None:
+            raise SystemExit("--train_file is required unless --test_only is set")
+    # ============================================================================
+
     import sys as _sys
 
     _local_src = "/data/projects/env_transfer/DNABERT/src"
 
-    # Evict any cached 'transformers' modules (the local fork) so the next
-    # import resolves fresh.
     _saved_transformers_modules = {
         k: v for k, v in _sys.modules.items()
         if k == "transformers" or k.startswith("transformers.")
@@ -532,8 +543,6 @@ def main():
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model_name)
 
-    # Restore sys.path and put the local-fork transformers modules back, so
-    # BertModel.from_pretrained (further down) still uses the DNABERT fork.
     _sys.path = _path_backup
     for k in list(_sys.modules.keys()):
         if k == "transformers" or k.startswith("transformers."):
@@ -547,6 +556,62 @@ def main():
             "this script requires offset_mapping/word_ids support."
         )
     print(f"Tokenizer type: {type(tokenizer).__name__} | is_fast: {tokenizer.is_fast}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.require_cuda and device.type != "cuda":
+        raise SystemExit("CUDA not available; exiting because --require_cuda was set.")
+
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        if not args.amp:
+            args.amp = True
+
+    # === added for prediction: test_only branch — test.tsv/sequence_test.tsv ===
+    # are picked up automatically via the SAME feature_path() logic already
+    # used for training, so no new file-discovery code is needed here.
+    if args.test_only:
+        feat_test = feature_path(args.test_file, args.feature_prefix)
+        print(f"[test_only] sequence file:  {args.test_file}")
+        print(f"[test_only] feature file:   {feat_test}  (auto-paired via feature_path)")
+
+        te_seq, te_feat, te_lab = load_split(
+            args.test_file, feat_test, args.num_additional_features)
+
+        test_ds = DNADatasetWithFeatures(
+            te_seq, te_feat, te_lab, tokenizer,
+            args.max_chars_per_token, args.num_additional_features)
+
+        pad_id   = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+        collator = lambda batch: token_aligned_collate(
+            batch, pad_token_id=pad_id, pad_to_multiple_of=8)
+
+        test_dl = DataLoader(
+            test_ds, batch_size=args.batch_size,
+            pin_memory=True, num_workers=args.num_workers, collate_fn=collator)
+
+        model = DNABERTTokenAlignedFusion(args)
+        state = torch.load(args.checkpoint_path, map_location=device)
+        # best_model.pt was saved via torch.save(model.state_dict(), ...) in train();
+        # also tolerate a dict-wrapped checkpoint with a 'model_state_dict' key.
+        if isinstance(state, dict) and "model_state_dict" in state:
+            state = state["model_state_dict"]
+        state = {k.replace("module.", ""): v for k, v in state.items()}
+        model.load_state_dict(state, strict=False)
+        model = model.to(device)
+        log_device(device, model)
+
+        loss, met, y_true, y_pred, probs = predict_epoch(model, test_dl, device, use_amp=args.amp)
+        print(f"[test_only] loss={loss:.4f}  acc={met['accuracy']:.4f}  "
+              f"f1={met['f1']:.4f}  mcc={met['mcc']:.4f}")
+
+        os.makedirs(args.output_dir, exist_ok=True)
+        out_path = os.path.join(args.output_dir, "predictions.tsv")
+        class_names = [str(i) for i in range(args.num_classes)]
+        write_predictions(out_path, te_seq, y_true, y_pred, probs, class_names)
+        print(f"Predictions written to {out_path}")
+        return
+    # ============================================================================
+
     feat_train = feature_path(args.train_file, args.feature_prefix)
     feat_dev   = feature_path(args.dev_file,   args.feature_prefix)
 
@@ -575,10 +640,6 @@ def main():
         dev_ds, batch_size=args.batch_size,
         pin_memory=True, num_workers=args.num_workers, collate_fn=collator)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if args.require_cuda and device.type != "cuda":
-        raise SystemExit("CUDA not available; exiting because --require_cuda was set.")
-
     model = DNABERTTokenAlignedFusion(args)
 
     if torch.cuda.device_count() > 1 and args.n_gpu > 1:
@@ -590,11 +651,6 @@ def main():
         raise SystemExit("Model not on CUDA; exiting because --require_cuda was set.")
 
     log_device(device, model)
-
-    if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
-        if not args.amp:
-            args.amp = True   # enable AMP by default on CUDA
 
     optim = AdamW(model.parameters(),
                   lr=args.learning_rate,
