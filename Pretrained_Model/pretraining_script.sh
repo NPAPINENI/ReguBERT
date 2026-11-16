@@ -1,10 +1,10 @@
 #!/bin/bash
 
 "$PYTHON" /Pretrained_Model/pretraining_ReguBERT.py\
-  --input_csv_path "/HUMAN_GENOME_700bp.tsv" \
+  --input_csv_path "/HUMAN_GENOME_700bp.tsv" \               #Any species data with Chromosome, start, end and Sequence
   --output_dir "/output_folder/" \
-  --remap_bw_path "/Human_Remap_Bigwig_File.bw" \
-  --max_chars_per_token 30 \     #hard cap for word length
+  --remap_bw_path "/Human_Remap_Bigwig_File.bw" \            #corresponding bigwig file for htat species
+  --max_chars_per_token 30 \                                 #hard cap for word length
   --mlm_probability 0.15 \      
   --mfm_probability 0.15 \
   --feature_noise_std 0.0 \
