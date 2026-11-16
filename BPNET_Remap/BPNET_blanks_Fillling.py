@@ -12,12 +12,11 @@ Usage
 python BPNET_blanks_Fillling.py \\
     --sequence_label_tsv     /path/to/test.tsv \\
     --signal_tsv             /path/to/sequence_test.tsv \\
-    --signal_ckpt            /path/to/pretrained_model.pt \\
+    --signal_ckpt            /download it from (https://drive.google.com/file/d/1H588-B-aCaedEehoWoqdFv-FepmqzVDM/view?usp=drive_link) \\
     --new_sequence_label_tsv /path/to/new_test.tsv \\
     --new_signal_tsv         /path/to/new_sequence_test.tsv
 
-Pretrained model (download the .pt file):
-https://drive.google.com/file/d/1H588-B-aCaedEehoWoqdFv-FepmqzVDM/view?usp=drive_link
+
 
 Requires bpnet.py (load_bpnet, fill_missing_signals) in the same
 folder as this script, or pass --bpnet_dir /path/to/that/folder.
