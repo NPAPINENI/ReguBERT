@@ -1,4 +1,4 @@
-
+#!/usr/bin/env python3
 """
 Fill pre-existing blank (NaN) signal positions with BPNet predictions
 =====================================================================
@@ -19,7 +19,7 @@ python BPNET_blanks_Fillling.py \\
 Pretrained model (download the .pt file):
 https://drive.google.com/file/d/1H588-B-aCaedEehoWoqdFv-FepmqzVDM/view?usp=drive_link
 
-Requires bp_net_missing.py (load_bpnet, fill_missing_signals) in the same
+Requires bpnet.py (load_bpnet, fill_missing_signals) in the same
 folder as this script, or pass --bpnet_dir /path/to/that/folder.
 """
 import argparse
@@ -41,12 +41,12 @@ def main():
     p.add_argument("--new_sequence_label_tsv", required=True, help="Output Sequence/Label TSV")
     p.add_argument("--new_signal_tsv", required=True, help="Output signal TSV, blanks filled")
     p.add_argument("--bpnet_dir", default=str(Path(__file__).resolve().parent),
-                   help="Folder containing bp_net_missing.py (default: this script's folder)")
+                   help="Folder containing bpnet.py (default: this script's folder)")
     p.add_argument("--batch_size", type=int, default=32)
     args = p.parse_args()
 
     sys.path.insert(0, args.bpnet_dir)
-    from bp_net_missing import load_bpnet, fill_missing_signals
+    from bpnet import load_bpnet, fill_missing_signals
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
