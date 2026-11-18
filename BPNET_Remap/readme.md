@@ -1,15 +1,11 @@
 # BPNet-ReMap
-
 **Variant-aware signal recovery for ReMap ChIP-seq occupancy, integrated with ReguBERT.**
-
 <p align="center">
   <img src="https://github.com/user-attachments/assets/f72d8055-73f5-4bb3-ac24-4bf58bfe217e" width="900" alt="BPNet-ReMap variant-aware architecture">
 </p>
 
 ## Overview
-
 Experimentally measured ChIP-seq occupancy exists only for the reference sequence, so no signal is available for an altered allele. To extend the framework to variant interpretation, we developed **BPNet-ReMap**, a BPNet-style convolutional regression model that learns the relationship between DNA sequence and ReMap occupancy from reference data.
-
 BPNet-ReMap is a dilated residual CNN rather than the original BPNet architecture. Instead of separate profile and count heads, it regresses a single per-nucleotide signal track.
 
 ## Training
